@@ -10,7 +10,11 @@ LARGHEZZA_CAM = 640
 ALTEZZA_CAM = 480
 FPS_DESIDERATI = 60
 
-offset_filtro = 85
+# Area attiva interna (più è alta, prima raggiungi i bordi dello schermo)
+MARGINE_X = 115
+MARGINE_Y_SU = 85
+MARGINE_Y_GIU = 105
+OVERSCAN = 0.05
 
 # Smoothing adattivo:
 # lento = più fermo per mirare con precisione | veloce = più reattivo sugli spostamenti ampi
@@ -20,8 +24,16 @@ distanza_veloce_px = 45.0
 
 fattore_scroll = 14
 cooldown_scroll = 0.04
-finestra_doppio_click = 0.45
-tempo_blocco_mira_click = 0.18  # Secondi di blocco cursore dopo un click per non sballare la mira
+zona_morta_scroll = 0.12
+tempo_blocco_mira_click = 0.16
+cooldown_click = 0.16
+cooldown_doppio_click = 0.34
+
+# Soglie pinch normalizzate (più permissive per evitare click mancati)
+SOGLIA_PINZA_SX = 0.31
+RILASCIO_PINZA_SX = 0.44
+SOGLIA_PINZA_2X = 0.29
+RILASCIO_PINZA_2X = 0.43
 
 pyautogui.FAILSAFE = False
 pyautogui.PAUSE = 0
@@ -46,13 +58,13 @@ cap.set(cv2.CAP_PROP_FRAME_HEIGHT, ALTEZZA_CAM)
 cap.set(cv2.CAP_PROP_FPS, FPS_DESIDERATI)
 cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
-print("Premi 'q' per uscire.")
+print("Premi 'q' per uscire | 'c' per resettare anchor e filtri.")
 print("Gesti distinti:")
-print("  - SOLO INDICE SU        -> Mira / Muovi cursore")
-print("  - POLLICE + MEDIO (tocco) -> Click sinistro (doppio tocco = Doppio click)")
-print("  - POLLICE + ANULARE       -> Doppio click diretto")
+print("  - SOLO INDICE SU          -> Mira / Muovi cursore")
+print("  - POLLICE + MEDIO (tocco) -> Click sinistro")
+print("  - POLLICE + ANULARE       -> Doppio click")
 print("  - PUGNO CHIUSO            -> Drag (tieni premuto e trascina)")
-print("  - 4 DITA APERTE SU/GIU'   -> Scroll verticale (cursore fermo)")
+print("  - SOLO MIGNOLO SU         -> Scroll verticale (su/giù rispetto all'anchor)")
 
 
 def clamp_interp(val, in_min, in_max, out_min, out_max):
@@ -64,6 +76,24 @@ def clamp_interp(val, in_min, in_max, out_min, out_max):
     elif t > 1.0:
         t = 1.0
     return out_min + t * (out_max - out_min)
+
+
+def mappa_schermo(x, y, w_cam, h_cam):
+    x_min = min(MARGINE_X, w_cam * 0.4)
+    x_max = max(w_cam - MARGINE_X, w_cam * 0.6)
+    y_min = min(MARGINE_Y_SU, h_cam * 0.4)
+    y_max = max(h_cam - MARGINE_Y_GIU, h_cam * 0.6)
+
+    nx = clamp_interp(x, x_min, x_max, 0.0, 1.0)
+    ny = clamp_interp(y, y_min, y_max, 0.0, 1.0)
+
+    scala = 1.0 + max(0.0, OVERSCAN)
+    sx = (nx - 0.5) * scala + 0.5
+    sy = (ny - 0.5) * scala + 0.5
+
+    tx = clamp_interp(sx, 0.0, 1.0, 0, larghezza_schermo)
+    ty = clamp_interp(sy, 0.0, 1.0, 0, altezza_schermo)
+    return tx, ty
 
 
 def dito_teso(lm, tip_idx, pip_idx, mcp_idx, wrist_idx):
@@ -82,7 +112,13 @@ def dito_teso(lm, tip_idx, pip_idx, mcp_idx, wrist_idx):
 is_dragging = False
 pinza_medio_attiva = False
 pinza_anulare_attiva = False
-ultimo_tap_medio_t = 0.0
+cnt_pinza_medio = 0
+cnt_pinza_anulare = 0
+cnt_scroll = 0
+scroll_attivo = False
+
+ultimo_click_t = 0.0
+ultimo_doppio_t = 0.0
 blocco_mira_fino = 0.0
 ultimo_scroll_t = 0.0
 scroll_anchor_y = None
@@ -91,6 +127,10 @@ x_vecchia, y_vecchia = None, None
 last_sent_x, last_sent_y = -9999, -9999
 prev_time = time.perf_counter()
 fps_stimato = 0.0
+
+dist_indice_norm = dist_medio_norm = dist_anulare_norm = dist_mignolo_norm = 0.0
+medio_smooth = None
+anulare_smooth = None
 
 while cap.isOpened():
     success, frame = cap.read()
@@ -113,6 +153,7 @@ while cap.isOpened():
 
     stato_corrente = "Idle"
     scala_mano = 0.0
+    mira_x = mira_y = None
 
     if results.multi_hand_landmarks:
         hand_landmarks = results.multi_hand_landmarks[0]
@@ -121,11 +162,11 @@ while cap.isOpened():
         w_f = float(larghezza_frame)
         h_f = float(altezza_frame)
 
-        # Punte dita e riferimenti del palmo in pixel
         px, py = lm[4].x * w_f, lm[4].y * h_f        # Pollice
         cx, cy = lm[8].x * w_f, lm[8].y * h_f        # Indice
         mx, my = lm[12].x * w_f, lm[12].y * h_f      # Medio
-        ax, ay = lm[16].x * w_f, lm[16].y * h_f      # Annullare
+        ax, ay = lm[16].x * w_f, lm[16].y * h_f      # Anulare
+        rx, ry = lm[20].x * w_f, lm[20].y * h_f      # Mignolo
 
         wx, wy = lm[0].x * w_f, lm[0].y * h_f        # Polso
         ix, iy = lm[5].x * w_f, lm[5].y * h_f        # Base indice
@@ -137,7 +178,6 @@ while cap.isOpened():
         scala_mano = max((lunghezza_palmo * 0.7) + (larghezza_nocche * 0.3), 35.0)
         soglia_movimento = max(2.0, min(6.0, scala_mano * 0.035))
 
-        # Stato delle 4 dita lunghe
         indice_teso = dito_teso(lm, 8, 6, 5, 0)
         medio_teso = dito_teso(lm, 12, 10, 9, 0)
         anulare_teso = dito_teso(lm, 16, 14, 13, 0)
@@ -146,49 +186,69 @@ while cap.isOpened():
         dita_tese = [indice_teso, medio_teso, anulare_teso, mignolo_teso]
         num_dita_tese = sum(dita_tese)
 
-        # Distanze normalizzate pollice-medio e pollice-anulare con isteresi
-        dist_medio_norm = math.hypot(px - mx, py - my) / scala_mano
-        dist_anulare_norm = math.hypot(px - ax, py - ay) / scala_mano
+        pugno_chiuso = (num_dita_tese == 0)
+        solo_mignolo = mignolo_teso and not indice_teso and not medio_teso and not anulare_teso
+
+        # Debounce per lo scroll a mignolo (evita ingressi accidentali)
+        if solo_mignolo and not is_dragging and not pinza_medio_attiva and not pinza_anulare_attiva:
+            cnt_scroll += 1
+            if cnt_scroll >= 3:
+                scroll_attivo = True
+        else:
+            cnt_scroll = 0
+            if not mignolo_teso:
+                scroll_attivo = False
+
+        dist_indice_norm = math.hypot(px - cx, py - cy) / scala_mano
+        d_m_raw = math.hypot(px - mx, py - my) / scala_mano
+        d_a_raw = math.hypot(px - ax, py - ay) / scala_mano
+        dist_mignolo_norm = math.hypot(px - rx, py - ry) / scala_mano
+
+        medio_smooth = d_m_raw if medio_smooth is None else medio_smooth * 0.3 + d_m_raw * 0.7
+        anulare_smooth = d_a_raw if anulare_smooth is None else anulare_smooth * 0.3 + d_a_raw * 0.7
+
+        dist_medio_norm = min(d_m_raw, medio_smooth)
+        dist_anulare_norm = min(d_a_raw, anulare_smooth)
+
+        # Pinze attive solo fuori da Drag e Scroll (non bloccano in apertura dita)
+        puo_pizzicare = (not is_dragging) and (not scroll_attivo)
 
         if pinza_medio_attiva:
-            if dist_medio_norm > 0.35:
+            if medio_smooth > RILASCIO_PINZA_SX:
                 pinza_medio_attiva = False
+                cnt_pinza_medio = 0
         else:
-            if dist_medio_norm < 0.23 and not is_dragging:
-                pinza_medio_attiva = True
-                blocco_mira_fino = now + tempo_blocco_mira_click
-                if (now - ultimo_tap_medio_t) <= finestra_doppio_click:
-                    pyautogui.doubleClick()
-                    ultimo_tap_medio_t = 0.0
-                    stato_corrente = "DOPPIO CLICK"
-                else:
+            if puo_pizzicare and dist_medio_norm < SOGLIA_PINZA_SX and not pinza_anulare_attiva:
+                cnt_pinza_medio += 1
+                if cnt_pinza_medio >= 1 and (now - ultimo_click_t) >= cooldown_click:
+                    pinza_medio_attiva = True
+                    cnt_pinza_medio = 0
+                    blocco_mira_fino = now + tempo_blocco_mira_click
                     pyautogui.click()
-                    ultimo_tap_medio_t = now
+                    ultimo_click_t = now
                     stato_corrente = "CLICK"
+            else:
+                cnt_pinza_medio = 0
 
         if pinza_anulare_attiva:
-            if dist_anulare_norm > 0.35:
+            if anulare_smooth > RILASCIO_PINZA_2X:
                 pinza_anulare_attiva = False
+                cnt_pinza_anulare = 0
         else:
-            if dist_anulare_norm < 0.23 and not is_dragging:
-                pinza_anulare_attiva = True
-                blocco_mira_fino = now + tempo_blocco_mira_click
-                pyautogui.doubleClick()
-                stato_corrente = "DOPPIO CLICK"
+            if puo_pizzicare and dist_anulare_norm < SOGLIA_PINZA_2X and not pinza_medio_attiva:
+                cnt_pinza_anulare += 1
+                if cnt_pinza_anulare >= 2 and (now - ultimo_doppio_t) >= cooldown_doppio_click:
+                    pinza_anulare_attiva = True
+                    cnt_pinza_anulare = 0
+                    blocco_mira_fino = now + tempo_blocco_mira_click
+                    pyautogui.doubleClick()
+                    ultimo_doppio_t = now
+                    stato_corrente = "DOPPIO CLICK"
+            else:
+                cnt_pinza_anulare = 0
 
-        # Classificazione esclusiva del gesto principale
-        # 1. DRAG: tutte e 4 le dita lunghe chiuse a pugno
-        pugno_chiuso = (num_dita_tese == 0)
+        gesto_scroll = scroll_attivo and not pinza_medio_attiva and not pinza_anulare_attiva
 
-        # 2. SCROLL: 4 dita aperte (mano aperta) e nessuna pinza attiva
-        gesto_scroll = (
-            not pugno_chiuso
-            and not pinza_medio_attiva
-            and not pinza_anulare_attiva
-            and num_dita_tese == 4
-        )
-
-        # 3. MIRA: solo l'indice teso (medio, anulare e mignolo piegati), senza pinze attive
         gesto_mira = (
             not pugno_chiuso
             and not gesto_scroll
@@ -200,21 +260,17 @@ while cap.isOpened():
             and not mignolo_teso
         )
 
-        # Punto di mira stabile sul palmo/base medio (non oscilla quando pieghi le punte)
         mira_x = (bx + wx) * 0.5
         mira_y = (by + wy) * 0.5
 
-        # --- ESECUZIONE ---
-
-        # A) DRAG (pugno chiuso)
+        # A) DRAG
         if pugno_chiuso:
             if not is_dragging:
                 pyautogui.mouseDown(button="left")
                 is_dragging = True
             stato_corrente = "DRAG"
 
-            x_raw = clamp_interp(mira_x, offset_filtro, larghezza_frame - offset_filtro, 0, larghezza_schermo)
-            y_raw = clamp_interp(mira_y, offset_filtro, altezza_frame - offset_filtro, 0, altezza_schermo)
+            x_raw, y_raw = mappa_schermo(mira_x, mira_y, larghezza_frame, altezza_frame)
             if x_vecchia is None or y_vecchia is None:
                 x_vecchia, y_vecchia = x_raw, y_raw
             x_stab = (x_vecchia * freno_veloce) + (x_raw * (1.0 - freno_veloce))
@@ -230,20 +286,21 @@ while cap.isOpened():
                 pyautogui.mouseUp(button="left")
                 is_dragging = False
 
-        # B) SCROLL (4 dita aperte, cursore fermo)
+        # B) SCROLL (solo mignolo su: su/giù rispetto al punto agganciato)
         if gesto_scroll:
             stato_corrente = "SCROLL"
             x_vecchia, y_vecchia = None, None
+            cnt_pinza_medio = 0
+            cnt_pinza_anulare = 0
 
-            mano_y = (by + my) * 0.5
+            mano_y = (by + wy) * 0.5
             if scroll_anchor_y is None:
                 scroll_anchor_y = mano_y
 
             offset_y_norm = (mano_y - scroll_anchor_y) / scala_mano
-            zona_morta = 0.13
 
-            if abs(offset_y_norm) > zona_morta and (now - ultimo_scroll_t) >= cooldown_scroll:
-                eccesso = abs(offset_y_norm) - zona_morta
+            if abs(offset_y_norm) > zona_morta_scroll and (now - ultimo_scroll_t) >= cooldown_scroll:
+                eccesso = abs(offset_y_norm) - zona_morta_scroll
                 velocita = min(4.0, 0.5 + eccesso * 4.5)
                 direzione = 1 if offset_y_norm < 0 else -1
                 pyautogui.scroll(int(direzione * fattore_scroll * velocita))
@@ -251,18 +308,13 @@ while cap.isOpened():
         else:
             scroll_anchor_y = None
 
-        # C) MIRA (solo con indice teso, fuori dal blocco post-click)
+        # C) MIRA
         mira_bloccata = now < blocco_mira_fino
         if gesto_mira and not mira_bloccata:
             if stato_corrente == "Idle":
                 stato_corrente = "MIRA"
 
-            x_target_raw = clamp_interp(
-                mira_x, offset_filtro, larghezza_frame - offset_filtro, 0, larghezza_schermo
-            )
-            y_target_raw = clamp_interp(
-                mira_y, offset_filtro, altezza_frame - offset_filtro, 0, altezza_schermo
-            )
+            x_target_raw, y_target_raw = mappa_schermo(mira_x, mira_y, larghezza_frame, altezza_frame)
 
             if x_vecchia is None or y_vecchia is None:
                 x_vecchia, y_vecchia = x_target_raw, y_target_raw
@@ -292,6 +344,14 @@ while cap.isOpened():
                 mp_drawing.DrawingSpec(color=(0, 0, 255), thickness=2),
             )
             cv2.circle(frame, (int(mira_x), int(mira_y)), 8, (255, 255, 0), cv2.FILLED)
+            if scroll_anchor_y is not None:
+                cv2.line(
+                    frame,
+                    (int(MARGINE_X), int(scroll_anchor_y)),
+                    (int(larghezza_frame - MARGINE_X), int(scroll_anchor_y)),
+                    (255, 0, 255),
+                    2,
+                )
 
     else:
         if is_dragging:
@@ -299,23 +359,51 @@ while cap.isOpened():
             pyautogui.mouseUp(button="left")
         pinza_medio_attiva = False
         pinza_anulare_attiva = False
+        cnt_pinza_medio = 0
+        cnt_pinza_anulare = 0
+        cnt_scroll = 0
+        scroll_attivo = False
         scroll_anchor_y = None
         x_vecchia, y_vecchia = None, None
+        medio_smooth = None
+        anulare_smooth = None
 
     if MOSTRA_FINESTRA:
+        cv2.rectangle(
+            frame,
+            (int(MARGINE_X), int(MARGINE_Y_SU)),
+            (int(larghezza_frame - MARGINE_X), int(altezza_frame - MARGINE_Y_GIU)),
+            (130, 130, 0),
+            1,
+        )
         cv2.putText(
             frame,
             f"{stato_corrente} | FPS:{fps_stimato:.1f}",
-            (30, 60),
+            (30, 50),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.85,
             (0, 255, 0),
             2,
         )
+        cv2.putText(
+            frame,
+            f"I:{dist_indice_norm:.2f} M:{dist_medio_norm:.2f} A:{dist_anulare_norm:.2f} R:{dist_mignolo_norm:.2f}",
+            (30, 82),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.62,
+            (255, 255, 0),
+            2,
+        )
         cv2.imshow("finestra pazza", frame)
 
-    if cv2.waitKey(1) & 0xFF == ord("q"):
+    key = cv2.waitKey(1) & 0xFF
+    if key == ord("q"):
         break
+    elif key == ord("c"):
+        scroll_anchor_y = None
+        x_vecchia, y_vecchia = None, None
+        medio_smooth = None
+        anulare_smooth = None
 
 if is_dragging:
     pyautogui.mouseUp(button="left")
